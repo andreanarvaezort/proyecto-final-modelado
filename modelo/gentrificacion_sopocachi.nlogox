@@ -1,0 +1,1707 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.0" snapToGrid="false">
+  <code><![CDATA[; Sopocachi: un hogar por vivienda. Un tick = un mes; enero 2011 = tick 0.
+extensions [csv]
+
+breed [hogares hogar]
+
+hogares-own [
+  ingreso
+  grupo
+  inicial?
+  meses-sobrecarga
+  por-salir?
+]
+
+patches-own [
+  alquiler-mes-anterior
+  alquiler
+  amenidad
+  bloque
+]
+
+globals [
+  fuente-ipc
+  registros
+  alquiler-inicial-ocupadas
+  ipc-anual
+  indice-precios
+  factor-ingreso
+  alquiler-inicial
+  n-iniciales
+  s0
+  presion
+
+  desplazados
+  desplazados-iniciales
+  desplazados-bajo desplazados-medio desplazados-alto
+  mudanzas-internas
+  salidas-voluntarias
+  llegadas-alto llegadas-otros
+  rechazados-alto rechazados-otros
+
+  desplazados-mes mudanzas-mes solicitudes-alto-mes
+
+]
+
+to setup
+  clear-all
+  if semilla != 0 [ random-seed semilla ]
+  if pct-alto-inicial + pct-bajo-inicial > 100
+    [ error "Los porcentajes iniciales de hogares altos y bajos no pueden sumar mas de 100." ]
+  if min (list ingreso-bajo-2011 ingreso-medio-2011 ingreso-alto-2011) <= 0
+    [ error "Los ingresos iniciales deben ser positivos." ]
+  if ocupacion-inicial <= 0 or ocupacion-inicial > 100
+    [ error "La ocupacion inicial debe ser mayor que 0 y no superar 100%." ]
+  if meses-tolerancia < 1 or meses-tolerancia != floor meses-tolerancia
+    [ error "La tolerancia debe ser un numero entero de meses mayor que cero." ]
+  if meses-simulacion < 0 or meses-simulacion != floor meses-simulacion
+    [ error "El horizonte debe ser un numero entero no negativo de meses transcurridos." ]
+  if usar-ipc-historico? and meses-simulacion > 155
+    [ error "El IPC disponible cubre enero de 2011 a diciembre de 2023: usar como maximo 155 meses transcurridos (ticks 0 a 155)." ]
+  cargar-datos
+  crear-viviendas
+  crear-hogares-iniciales
+  preparar-indicadores
+  actualizar-visual
+  reset-ticks
+  set registros []
+  registrar-datos
+end
+
+to cargar-datos
+
+  set ipc-anual [6.90 4.54 6.48 5.19 2.95 4.00 2.71 1.51 1.47 0.67 0.90 3.12 2.12]
+  set fuente-ipc "Serie incorporada INE/BCB"
+  let ruta ""
+  if file-exists? "Datos de entrada/ipc_bolivia.csv"
+    [ set ruta "Datos de entrada/ipc_bolivia.csv" ]
+  if file-exists? "ipc_bolivia.csv" [ set ruta "ipc_bolivia.csv" ]
+  if usar-ipc-historico? and ruta != "" [
+    let filas but-first csv:from-file ruta
+    if length filas != 13 [ error "El IPC debe contener los 13 anios de 2011 a 2023." ]
+    let serie []
+    let posicion 0
+    foreach filas [ fila ->
+      if length fila < 2 [ error "El CSV del IPC necesita columnas de anio y tasa." ]
+      if item 0 fila != 2011 + posicion [ error "El IPC debe estar ordenado de 2011 a 2023, sin anios faltantes." ]
+      let tasa item 1 fila
+      if not is-number? tasa [ error "Las tasas del IPC deben ser numeros." ]
+      if abs (tasa - item posicion ipc-anual) > 0.000001
+        [ error "El CSV no coincide con la serie corroborada. Revisar la fuente antes de cambiar las tasas." ]
+      set serie lput tasa serie
+      set posicion posicion + 1
+    ]
+    set ipc-anual serie
+    set fuente-ipc "CSV local cotejado INE/BCB"
+  ]
+  if not usar-ipc-historico? [ set fuente-ipc word "Escenario manual: " (word inflacion-anual "% anual") ]
+
+  set indice-precios 1
+  set factor-ingreso 1
+end
+
+to crear-viviendas
+  ask patches [
+
+    set amenidad max list 0 (1 - (distancexy -5 4) / 22)
+    set bloque floor ((pxcor - min-pxcor) / 5) + ceiling (world-width / 5) * floor ((pycor - min-pycor) / 5)
+  ]
+
+end
+
+to crear-hogares-iniciales
+  let n-hog round (count patches * ocupacion-inicial / 100)
+  create-hogares n-hog [
+    let r random-float 100
+    set grupo ifelse-value (r < pct-alto-inicial) [ "alto" ]
+              [ ifelse-value (r < pct-alto-inicial + pct-bajo-inicial) [ "bajo" ] [ "medio" ] ]
+    set ingreso ingreso-aleatorio grupo
+    set inicial? true
+    set meses-sobrecarga 0
+    set por-salir? false
+    move-to one-of patches with [ not any? hogares-here ]
+
+    set alquiler ingreso * (0.20 + random-float 0.15)
+  ]
+
+  ask patches with [ not any? hogares-here ] [
+    let vec other patches in-radius 3 with [ any? hogares-here ]
+    set alquiler ifelse-value any? vec [ mean [alquiler] of vec ] [ mean [alquiler] of patches with [any? hogares-here] ]
+  ]
+end
+
+to preparar-indicadores
+  ask patches [ set alquiler-mes-anterior alquiler ]
+  set n-iniciales count hogares
+  set s0 count hogares with [ grupo = "alto" ] / count hogares
+  set alquiler-inicial mean [alquiler] of patches
+  set alquiler-inicial-ocupadas alquiler-promedio-ocupadas
+  set presion 0
+end
+
+to-report ingreso-aleatorio [ g ]
+
+  let m ifelse-value (g = "bajo") [ ingreso-bajo-2011 ]
+        [ ifelse-value (g = "medio") [ ingreso-medio-2011 ] [ ingreso-alto-2011 ] ]
+  report m * factor-ingreso * exp (0.25 * random-normal 0 1 - 0.03125)
+end
+
+to go
+  if ticks >= meses-simulacion [ stop ]
+  set desplazados-mes 0
+  set mudanzas-mes 0
+
+  actualizar-ingresos
+  actualizar-alquileres
+  evaluar-capacidad-pago
+  buscar-vivienda
+  salidas
+  llegada-nuevos-hogares
+  actualizar-visual
+  tick
+  registrar-datos
+end
+
+to-report inflacion-anual-actual
+  let i floor ((ticks + 1) / 12)
+  ifelse usar-ipc-historico? and i < length ipc-anual
+    [ report item i ipc-anual ]
+    [ report inflacion-anual ]
+end
+
+to-report tasa-mensual [ anual ]
+  report (1 + anual / 100) ^ (1 / 12) - 1
+end
+
+to actualizar-ingresos
+  let g tasa-mensual crecimiento-ingreso-anual
+  set factor-ingreso factor-ingreso * (1 + g)
+  ask hogares [ set ingreso ingreso * (1 + g) ]
+end
+
+to actualizar-alquileres
+  let pi-m tasa-mensual inflacion-anual-actual
+  set indice-precios indice-precios * (1 + pi-m)
+  let tope-m tasa-mensual tope-aumento-anual
+  ask patches [
+    set alquiler-mes-anterior alquiler
+    let vec hogares in-radius 2
+    let s ifelse-value any? vec [ count vec with [ grupo = "alto" ] / count vec ] [ s0 ]
+    let g traspaso-inflacion * pi-m
+          + (beta-vecindario / 100) * max list 0 (s - s0)
+          + (beta-presion / 100) * presion
+    if not any? hogares-here [ set g g - descuento-vacancia / 100 ]
+    if regulada? [ set g min list g tope-m ]
+    set alquiler alquiler * (1 + g)
+  ]
+end
+
+to-report regulacion-activa?
+  report regulacion? and ticks >= inicio-regulacion
+end
+
+to-report regulacion-en-paso?
+
+  report regulacion? and ticks + 1 >= inicio-regulacion
+end
+
+to-report regulada?
+  report regulacion-en-paso? and (ambito-regulacion = "todas las viviendas" or any? hogares-here)
+end
+
+to-report precio-entrada
+  let vec other patches in-radius 2 with [ any? hogares-here ]
+  let ref ifelse-value any? vec [ mean [alquiler] of vec ] [ alquiler ]
+  let p alquiler + ajuste-nuevo-contrato * (ref - alquiler)
+  if regulacion-en-paso? and ambito-regulacion = "todas las viviendas" [
+
+    let techo alquiler-mes-anterior * (1 + tasa-mensual tope-aumento-anual)
+    set p min list p techo
+  ]
+  report p
+end
+
+to evaluar-capacidad-pago
+  ask hogares [
+    ifelse alquiler > ingreso * max-carga / 100
+      [ set meses-sobrecarga meses-sobrecarga + 1 ]
+      [ set meses-sobrecarga 0 ]
+  ]
+end
+
+to buscar-vivienda
+  ask hogares with [ meses-sobrecarga >= meses-tolerancia ] [
+    let limite ingreso * max-carga / 100
+    let opciones patches with [ not any? hogares-here and precio-entrada <= limite ]
+    ifelse any? opciones [
+      let destino min-one-of opciones [ distance myself ]
+      let p [precio-entrada] of destino
+      move-to destino
+      set alquiler p
+      set meses-sobrecarga 0
+      set mudanzas-internas mudanzas-internas + 1
+      set mudanzas-mes mudanzas-mes + 1
+    ] [
+      set por-salir? true
+    ]
+  ]
+end
+
+to salidas
+  ask hogares with [ por-salir? ] [
+    set desplazados desplazados + 1
+    set desplazados-mes desplazados-mes + 1
+    if inicial? [ set desplazados-iniciales desplazados-iniciales + 1 ]
+    if grupo = "bajo"  [ set desplazados-bajo desplazados-bajo + 1 ]
+    if grupo = "medio" [ set desplazados-medio desplazados-medio + 1 ]
+    if grupo = "alto"  [ set desplazados-alto desplazados-alto + 1 ]
+    die
+  ]
+  ask hogares [
+    if random-float 100 < tasa-salida-voluntaria [
+      set salidas-voluntarias salidas-voluntarias + 1
+      die
+    ]
+  ]
+end
+
+to llegada-nuevos-hogares
+  let n-alto random-poisson llegadas-alto-mes
+  let n-otros random-poisson llegadas-otros-mes
+  let vacantes count patches with [ not any? hogares-here ]
+
+  set presion n-alto / (n-alto + vacantes + 0.000001)
+  set solicitudes-alto-mes n-alto
+
+  let cola shuffle sentence (n-values n-alto [ "alto" ]) (n-values n-otros [ "otro" ])
+  foreach cola [ t ->
+    let g t
+    if g = "otro" [
+      set g ifelse-value (random-float (pct-bajo-inicial + (100 - pct-alto-inicial - pct-bajo-inicial)) < pct-bajo-inicial) [ "bajo" ] [ "medio" ]
+    ]
+    intentar-ingreso g
+  ]
+end
+
+to intentar-ingreso [ g ]
+  let ing ingreso-aleatorio g
+  let limite ing * max-carga / 100
+  let accesibles patches with [ not any? hogares-here and precio-entrada <= limite ]
+  ifelse any? accesibles [
+    let muestra n-of (min list 10 count accesibles) accesibles
+
+    let destino ifelse-value (g = "alto")
+      [ max-one-of muestra [ amenidad + proporcion-alto-entorno ] ]
+      [ min-one-of muestra [ precio-entrada ] ]
+    let p [precio-entrada] of destino
+    create-hogares 1 [
+      set grupo g
+      set ingreso ing
+      set inicial? false
+      set meses-sobrecarga 0
+      set por-salir? false
+      move-to destino
+      set alquiler p
+    ]
+    ifelse g = "alto" [ set llegadas-alto llegadas-alto + 1 ] [ set llegadas-otros llegadas-otros + 1 ]
+  ] [
+
+    ifelse g = "alto" [ set rechazados-alto rechazados-alto + 1 ] [ set rechazados-otros rechazados-otros + 1 ]
+  ]
+end
+
+to-report proporcion-alto-entorno
+  let vec hogares in-radius 2
+  report ifelse-value any? vec [ count vec with [ grupo = "alto" ] / count vec ] [ 0 ]
+end
+
+to actualizar-visual
+
+  ask patches [
+    ifelse any? hogares-here
+      [ set pcolor [245 245 245] ]
+      [ set pcolor [65 65 65] ]
+  ]
+  ask hogares [
+    set size 0.80
+    set shape ifelse-value inicial? [ "circle" ] [ "square" ]
+    set color color-grupo grupo
+  ]
+end
+
+to-report color-grupo [ g ]
+
+  if g = "bajo" [ report [230 159 0] ]
+  if g = "medio" [ report [0 114 178] ]
+  report [204 121 167]
+end
+
+to-report anio report 2011 + floor (ticks / 12) end
+to-report mes report 1 + (ticks mod 12) end
+
+to-report alquiler-promedio
+  report mean [alquiler] of patches
+end
+
+to-report alquiler-promedio-ocupadas
+  let oc patches with [ any? hogares-here ]
+  report ifelse-value any? oc [ mean [alquiler] of oc ] [ 0 ]
+end
+
+to-report alquiler-solo-inflacion
+  report alquiler-inicial * indice-precios
+end
+
+to-report componente-demanda
+  report 100 * (alquiler-promedio / alquiler-solo-inflacion - 1)
+end
+
+to-report tasa-desplazamiento
+  report 100 * desplazados-iniciales / n-iniciales
+end
+
+to-report pct-iniciales-que-permanecen
+  report 100 * count hogares with [ inicial? ] / n-iniciales
+end
+
+to-report viviendas-vacias
+  report count patches with [ not any? hogares-here ]
+end
+
+to-report pct-vacias
+  report 100 * viviendas-vacias / count patches
+end
+
+to-report pct-grupo [ g ]
+  if not any? hogares [ report 0 ]
+  report 100 * count hogares with [ grupo = g ] / count hogares
+end
+
+to-report carga-promedio
+  if not any? hogares [ report 0 ]
+  report 100 * mean [ alquiler / ingreso ] of hogares
+end
+
+to-report pct-sobrecargados
+  if not any? hogares [ report 0 ]
+  report 100 * count hogares with [ alquiler > ingreso * max-carga / 100 ] / count hogares
+end
+
+to-report segregacion-comparable?
+  report any? hogares with [grupo = "alto"] and any? hogares with [grupo != "alto"]
+end
+
+to-report indice-disimilitud
+  let A count hogares with [ grupo = "alto" ]
+  let B count hogares with [ grupo != "alto" ]
+  if A = 0 or B = 0 [ report 0 ]
+  let total 0
+  foreach sort remove-duplicates [bloque] of patches [ j ->
+    let aj count hogares with [ grupo = "alto" and [bloque] of patch-here = j ]
+    let bj count hogares with [ grupo != "alto" and [bloque] of patch-here = j ]
+    set total total + abs (aj / A - bj / B)
+  ]
+  report total / 2
+end
+
+to-report indice-diversidad
+  let h 0
+  foreach ["bajo" "medio" "alto"] [ g ->
+    let p pct-grupo g / 100
+    if p > 0 [ set h h - p * ln p ]
+  ]
+  report h / ln 3
+end
+
+to-report percentil-alquiler [ p ]
+  let l sort [alquiler] of patches with [ any? hogares-here ]
+  if empty? l [ report 0 ]
+  report item (floor (p / 100 * (length l - 1))) l
+end
+
+to-report pct-en-rango-observado
+  let oc patches with [ any? hogares-here ]
+  if not any? oc [ report 0 ]
+  report 100 * count oc with [ alquiler >= 1200 and alquiler <= 6000 ] / count oc
+end
+
+to-report encabezado-datos
+  report (list "semilla" "tick" "anio" "mes" "regulacion?" "ambito-regulacion"
+    "llegadas-alto-mes" "llegadas-otros-mes" "crecimiento-ingreso-anual"
+    "tope-aumento-anual" "inicio-regulacion" "hogares" "viviendas-vacias"
+    "alquiler-promedio" "alquiler-promedio-ocupadas" "referencia-ipc-ocupadas"
+    "desplazados" "desplazados-iniciales" "tasa-desplazamiento"
+    "mudanzas-internas" "salidas-voluntarias" "pct-bajo" "pct-medio" "pct-alto"
+    "indice-disimilitud" "segregacion-comparable?" "indice-diversidad"
+    "carga-promedio" "pct-sobrecargados" "fuente-ipc")
+end
+
+to registrar-datos
+  let fila (list semilla ticks anio mes regulacion? ambito-regulacion
+    llegadas-alto-mes llegadas-otros-mes crecimiento-ingreso-anual
+    tope-aumento-anual inicio-regulacion count hogares viviendas-vacias
+    alquiler-promedio alquiler-promedio-ocupadas referencia-ipc-ocupadas
+    desplazados desplazados-iniciales tasa-desplazamiento mudanzas-internas
+    salidas-voluntarias (pct-grupo "bajo") (pct-grupo "medio") (pct-grupo "alto")
+    indice-disimilitud segregacion-comparable? indice-diversidad
+    carga-promedio pct-sobrecargados fuente-ipc)
+  set registros lput fila registros
+end
+
+to-report referencia-ipc-ocupadas
+
+  report alquiler-inicial-ocupadas * indice-precios
+end
+
+to exportar-datos
+  let archivo user-new-file
+  if archivo != false [ guardar-datos archivo ]
+end
+
+to guardar-datos [ archivo ]
+  csv:to-file archivo (fput encabezado-datos registros)
+end
+]]></code>
+  <widgets><note x="10" y="5" width="1305" height="35" fontSize="18" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">SOPOCACHI | Alquileres, movilidad residencial y segregacion</note><note x="10" y="45" width="260" height="24" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Controles principales</note><input x="10" multiline="false" y="75" height="55" variable="semilla" type="number" width="122">1</input>
+<input x="140" multiline="false" y="75" height="55" variable="meses-simulacion" type="number" width="130">155</input>
+<button x="10" y="137" width="82" height="35" disableUntilTicks="false" forever="false" kind="Observer" display="iniciar" sizeVersion="0">setup</button><button x="98" y="137" width="82" height="35" disableUntilTicks="true" forever="false" kind="Observer" display="un mes" sizeVersion="0">go</button><button x="186" y="137" width="82" height="35" disableUntilTicks="true" forever="true" kind="Observer" display="correr" sizeVersion="0">go</button><note x="10" y="182" width="270" height="35" fontSize="11" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Escenario de llegada y capacidad de pago</note><slider x="10" step="0.5" y="219" max="20" display="llegadas-alto-mes" height="33" min="0" direction="Horizontal" default="2" variable="llegadas-alto-mes" units="hog/mes" width="260" sizeVersion="0" />
+<slider x="10" step="0.5" y="259" max="15" display="crecimiento-ingreso-anual" height="33" min="0" direction="Horizontal" default="5" variable="crecimiento-ingreso-anual" units="%" width="260" sizeVersion="0" />
+<slider x="10" step="1" y="299" max="60" display="max-carga" height="33" min="20" direction="Horizontal" default="35" variable="max-carga" units="% ingreso" width="260" sizeVersion="0" />
+<slider x="10" step="1" y="339" max="12" display="meses-tolerancia" height="33" min="1" direction="Horizontal" default="3" variable="meses-tolerancia" units="meses" width="260" sizeVersion="0" />
+<note x="10" y="387" width="270" height="28" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Politica hipotetica de alquileres</note><switch x="10" y="419" height="33" on="false" variable="regulacion?" display="regulacion?" width="260" sizeVersion="0" />
+<slider x="10" step="0.5" y="459" max="20" display="tope-aumento-anual" height="33" min="0" direction="Horizontal" default="5" variable="tope-aumento-anual" units="%/año" width="260" sizeVersion="0" />
+<slider x="10" step="1" y="499" max="155" display="inicio-regulacion" height="33" min="0" direction="Horizontal" default="0" variable="inicio-regulacion" units="mes" width="260" sizeVersion="0" />
+<chooser x="10" y="539" height="60" variable="ambito-regulacion" current="0" width="260" display="ambito-regulacion"><choice type="string" value="solo contratos vigentes" /><choice type="string" value="todas las viviendas" /></chooser>
+<button x="10" y="612" width="260" height="35" disableUntilTicks="true" forever="false" kind="Observer" display="guardar CSV" sizeVersion="0">exportar-datos</button><note x="10" y="659" width="260" height="80" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Configurar antes de iniciar cada corrida.
+Usar la misma semilla para repetirla.
+Enero 2011 = 0; diciembre 2023 = 155.</note><view x="290" wrappingAllowedX="false" y="55" frameRate="30" minPycor="-12" height="405" showTickCounter="true" patchSize="16.0" fontSize="10" wrappingAllowedY="false" width="405" tickCounterLabel="meses transcurridos" maxPycor="12" updateMode="1" maxPxcor="12" minPxcor="-12" />
+<note x="290" y="463" width="405" height="45" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Cada casilla = una vivienda.
+Espacio sintetico, no mapa real.</note><note x="715" y="55" width="600" height="25" fontSize="14" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Leyenda de hogares</note><note x="715" y="88" width="20" height="20" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="-1663232" backgroundDark="-1663232"> </note><note x="743" y="86" width="170" height="25" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Ingreso bajo</note><note x="920" y="88" width="20" height="20" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="-16747854" backgroundDark="-16747854"> </note><note x="948" y="86" width="170" height="25" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Ingreso medio</note><note x="1120" y="88" width="20" height="20" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="-3376729" backgroundDark="-3376729"> </note><note x="1148" y="86" width="170" height="25" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Ingreso alto</note><note x="715" y="117" width="610" height="50" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Circulo = residente inicial | Cuadrado = hogar que llego despues.
+Fondo claro = ocupada | Fondo gris oscuro = vivienda vacia.</note><monitor x="715" y="179" width="200" height="48" fontSize="12" precision="0" display="Fecha (anio-mes)" sizeVersion="0">word anio (word "-" mes)</monitor><monitor x="920" y="179" width="200" height="48" fontSize="12" precision="0" display="Hogares residentes" sizeVersion="0">count hogares</monitor><monitor x="1125" y="179" width="200" height="48" fontSize="12" precision="0" display="Viviendas vacias" sizeVersion="0">viviendas-vacias</monitor><monitor x="715" y="235" width="200" height="48" fontSize="12" precision="1" display="Alquiler ocupado (Bs)" sizeVersion="0">alquiler-promedio-ocupadas</monitor><monitor x="920" y="235" width="200" height="48" fontSize="12" precision="1" display="Carga media (% ingreso)" sizeVersion="0">carga-promedio</monitor><monitor x="1125" y="235" width="200" height="48" fontSize="12" precision="1" display="Sobrecargados (%)" sizeVersion="0">pct-sobrecargados</monitor><monitor x="715" y="291" width="200" height="48" fontSize="12" precision="1" display="Desplazados iniciales (%)" sizeVersion="0">tasa-desplazamiento</monitor><monitor x="920" y="291" width="200" height="48" fontSize="12" precision="1" display="Residentes iniciales (%)" sizeVersion="0">pct-iniciales-que-permanecen</monitor><monitor x="1125" y="291" width="200" height="48" fontSize="12" precision="0" display="Salidas economicas (total)" sizeVersion="0">desplazados</monitor><monitor x="715" y="347" width="200" height="48" fontSize="12" precision="3" display="Segregacion altos/resto" sizeVersion="0">ifelse-value segregacion-comparable? [precision indice-disimilitud 3] ["No comparable"]</monitor><monitor x="920" y="347" width="200" height="48" fontSize="12" precision="3" display="Diversidad (tres grupos)" sizeVersion="0">indice-diversidad</monitor><monitor x="1125" y="347" width="200" height="48" fontSize="12" precision="0" display="Politica en el mes actual" sizeVersion="0">regulacion-activa?</monitor><monitor x="715" y="403" width="610" height="48" fontSize="12" precision="0" display="Fuente del IPC" sizeVersion="0">fuente-ipc</monitor><note x="715" y="460" width="610" height="50" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Los graficos muestran resultados simulados. No prueban por si solos
+que los valores coincidan con alquileres reales de Sopocachi.</note><plot x="290" y="520" width="510" height="200" display="Alquiler de viviendas ocupadas" xAxis="meses transcurridos" yAxis="Bs/mes" xMin="0.0" xMax="155.0" yMin="0.0" yMax="10.0" autoPlotX="true" autoPlotY="true" legend="true"><setup /><update /><pen display="promedio simulado" color="-16747854" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [0 114 178]</setup><update>plot alquiler-promedio-ocupadas</update></pen><pen display="referencia con IPC completo" color="-10526881" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [95 95 95]</setup><update>plot referencia-ipc-ocupadas</update></pen></plot><plot x="815" y="520" width="510" height="200" display="Movilidad residencial acumulada" xAxis="meses transcurridos" yAxis="hogares" xMin="0.0" xMax="155.0" yMin="0.0" yMax="10.0" autoPlotX="true" autoPlotY="true" legend="true"><setup /><update /><pen display="salidas economicas" color="-2793984" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [213 94 0]</setup><update>plot desplazados</update></pen><pen display="mudanzas internas" color="-16747854" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [0 114 178]</setup><update>plot mudanzas-internas</update></pen><pen display="salidas voluntarias" color="-10526881" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [95 95 95]</setup><update>plot salidas-voluntarias</update></pen></plot><plot x="290" y="735" width="510" height="200" display="Composicion de hogares residentes" xAxis="meses transcurridos" yAxis="%" xMin="0.0" xMax="155.0" yMin="0.0" yMax="100.0" autoPlotX="true" autoPlotY="false" legend="true"><setup /><update /><pen display="bajo" color="-1663232" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [230 159 0]</setup><update>plot pct-grupo "bajo"</update></pen><pen display="medio" color="-16747854" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [0 114 178]</setup><update>plot pct-grupo "medio"</update></pen><pen display="alto" color="-3376729" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [204 121 167]</setup><update>plot pct-grupo "alto"</update></pen></plot><plot x="815" y="735" width="510" height="200" display="Segregacion y diversidad" xAxis="meses transcurridos" yAxis="indice 0-1" xMin="0.0" xMax="155.0" yMin="0.0" yMax="1.0" autoPlotX="true" autoPlotY="false" legend="true"><setup /><update /><pen display="segregacion altos/resto" color="-3376729" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [204 121 167]</setup><update>if segregacion-comparable? [ plotxy ticks indice-disimilitud ]</update></pen><pen display="diversidad de tres grupos" color="-16736653" legend="true" interval="1.0" mode="0"><setup>set-plot-pen-color [0 158 115]</setup><update>plotxy ticks indice-diversidad</update></pen></plot><note x="10" y="955" width="1315" height="30" fontSize="13" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">SUPUESTOS INICIALES Y AJUSTES DEL MODELO | Valores provisionales para experimentar; no son mediciones del barrio.</note><slider x="10" step="1" y="995" max="100" display="ocupacion-inicial" height="33" min="70" direction="Horizontal" default="92" variable="ocupacion-inicial" units="%" width="250" sizeVersion="0" />
+<slider x="275" step="1" y="995" max="80" display="pct-bajo-inicial" height="33" min="0" direction="Horizontal" default="30" variable="pct-bajo-inicial" units="%" width="250" sizeVersion="0" />
+<slider x="540" step="1" y="995" max="50" display="pct-alto-inicial" height="33" min="0" direction="Horizontal" default="15" variable="pct-alto-inicial" units="%" width="250" sizeVersion="0" />
+<input x="805" multiline="false" y="995" height="60" variable="ingreso-bajo-2011" type="number" width="250">3500</input>
+<input x="1070" multiline="false" y="995" height="60" variable="ingreso-medio-2011" type="number" width="250">7500</input>
+<input x="10" multiline="false" y="1065" height="60" variable="ingreso-alto-2011" type="number" width="250">16000</input>
+<slider x="275" step="0.5" y="1065" max="20" display="llegadas-otros-mes" height="33" min="0" direction="Horizontal" default="3" variable="llegadas-otros-mes" units="hog/mes" width="250" sizeVersion="0" />
+<slider x="540" step="0.1" y="1065" max="3" display="tasa-salida-voluntaria" height="33" min="0" direction="Horizontal" default="0.6" variable="tasa-salida-voluntaria" units="%/mes" width="250" sizeVersion="0" />
+<switch x="805" y="1065" height="33" on="true" variable="usar-ipc-historico?" display="usar-ipc-historico?" width="250" sizeVersion="0" />
+<slider x="1070" step="0.5" y="1065" max="25" display="inflacion-anual" height="33" min="0" direction="Horizontal" default="3" variable="inflacion-anual" units="%/año" width="250" sizeVersion="0" />
+<slider x="10" step="0.05" y="1135" max="1.5" display="traspaso-inflacion" height="33" min="0" direction="Horizontal" default="0.45" variable="traspaso-inflacion" width="250" sizeVersion="0" />
+<slider x="275" step="0.05" y="1135" max="3" display="beta-vecindario" height="33" min="0" direction="Horizontal" default="0.5" variable="beta-vecindario" units="%/mes" width="250" sizeVersion="0" />
+<slider x="540" step="0.05" y="1135" max="3" display="beta-presion" height="33" min="0" direction="Horizontal" default="0.5" variable="beta-presion" units="%/mes" width="250" sizeVersion="0" />
+<slider x="805" step="0.1" y="1135" max="2" display="descuento-vacancia" height="33" min="0" direction="Horizontal" default="0.5" variable="descuento-vacancia" units="%/mes" width="250" sizeVersion="0" />
+<slider x="1070" step="0.05" y="1135" max="1" display="ajuste-nuevo-contrato" height="33" min="0" direction="Horizontal" default="0.5" variable="ajuste-nuevo-contrato" width="250" sizeVersion="0" />
+<note x="10" y="1210" width="1315" height="55" fontSize="12" markdown="false" textColorLight="-16777216" textColorDark="-16777216" backgroundLight="0" backgroundDark="0">Ingreso medio restante = 100 - % bajo - % alto. Ingresos en Bs por hogar/mes.
+Con IPC historico activo se ignora la inflacion manual. Consulte la pestana Informacion para ODD, ecuaciones, fuentes y limites.</note></widgets>
+  
+  <info>## PROPOSITO Y ALCANCE
+
+Simulacion basada en agentes de la gentrificacion y segregacion economica en Sopocachi (La Paz). El objetivo es explorar como cambios de alquiler, ingresos y llegada de nuevos hogares afectan la permanencia de hogares inquilinos, y comparar una politica hipotetica de regulacion.
+
+Se representa movilidad residencial: una mudanza dentro del barrio o una salida del barrio. No se representa desplazamiento diario al trabajo. El espacio es una cuadricula sintetica de 625 viviendas, no un mapa geografico ni una muestra estadistica de Sopocachi.
+
+## USO RAPIDO
+
+1. Configurar llegadas de hogares altos, crecimiento del ingreso y capacidad de pago.
+2. Elegir si se activa la regulacion, su tope anual, inicio y ambito.
+3. Pulsar `iniciar`, `un mes` o `correr`. Reiniciar para comparar otra configuracion. Mantener la semilla permite repetir una corrida; usar varias semillas permite evaluar variacion aleatoria.
+4. Pulsar `guardar CSV` para exportar todos los estados de la corrida en un archivo. Se abre directamente en pandas con `pd.read_csv("archivo.csv")`; incluye encabezado y no incluye metadatos previos. BehaviorSpace conserva su formato habitual de tablas.
+
+Los supuestos secundarios estan debajo de los cuatro graficos. Deben configurarse antes de iniciar, no cambiarse durante una corrida usada para comparar escenarios. El horizonte es de 155 meses transcurridos: tick 0 = enero 2011, 149 = junio 2023, 150 = julio 2023 y 155 = diciembre 2023. Hay 156 estados, contando el inicial.
+
+## LEYENDA E INDICADORES
+
+Naranja (#E69F00): ingreso bajo. Azul (#0072B2): ingreso medio. Purpura (#CC79A7): ingreso alto. Son identificadores visuales, sin juicios sobre los hogares. La paleta procede de Okabe e Ito, Color Universal Design (https://jfly.uni-koeln.de/color/). Se complementa con formas: circulo para residentes iniciales y cuadrado para nuevos hogares. Fondo claro: vivienda ocupada; gris oscuro: vacia. El fondo no representa precios.
+
+Alquiler: el grafico usa viviendas ocupadas; compara con el alquiler ocupado inicial ajustado solo por IPC completo. La segunda curva es una referencia matematica, no datos reales observados ni una estimacion aislada de la demanda. El promedio de todas las viviendas sigue disponible en los CSV.
+
+Movilidad: las salidas economicas incluyen a todos los hogares; las mudanzas internas no son salidas del barrio. La tasa de desplazamiento usa solo residentes iniciales desplazados economicamente divididos entre hogares iniciales. Las salidas voluntarias se cuentan aparte. La permanencia de residentes iniciales tambien disminuye por salidas voluntarias.
+
+Composicion: porcentajes de los tres grupos entre hogares actualmente residentes, no entre todos los hogares que pasaron por el barrio. Los grupos permanecen asignados segun la categoria inicial de ingreso.
+
+Segregacion: indice de disimilitud entre altos y no altos por bloques sinteticos de 5x5. D = 0 representa igual distribucion de los dos grupos entre bloques, D = 1 separacion completa. Si falta un grupo, la interfaz muestra "No comparable" y no dibuja D. Por compatibilidad el CSV numerico conserva D = 0 y agrega `segregacion-comparable?`; filtrar esta columna antes de interpretar D.
+
+Diversidad: Shannon normalizado para tres grupos. H = 1 con tres proporciones iguales; H = 0 con un unico grupo o sin hogares. Si no hay hogares, debe interpretarse junto con el contador de residentes. Diversidad y segregacion miden cosas diferentes.
+
+## PROTOCOLO ODD: 1. PROPOSITO
+
+Explorar mecanismos y escenarios de movilidad residencial y segregacion economica. El modelo no predice una fecha real de expulsion de hogares ni estima un efecto causal observado de una ley.
+
+## ODD: 2. ENTIDADES, ESTADOS Y ESCALAS
+
+Agentes: hogares, con ingreso mensual, grupo bajo/medio/alto, condicion de residente inicial, meses consecutivos de sobrecarga y marca de salida economica.
+
+Entorno: una vivienda por patch, con alquiler, alquiler del mes anterior, atractivo de localizacion y bloque. El atractivo es una funcion sintetica de distancia al foco (-5,4), alusivo al eje Plaza Abaroa/Av. 20 de Octubre; no usa coordenadas reales ni distancias en metros.
+
+Estado global: IPC, factores acumulados de precios e ingresos, presion de solicitudes, hogares iniciales, contadores de salidas, mudanzas, entradas y rechazos. Entrada: tasas y reglas configuradas. Salida: precios, carga de pago, movilidad, composicion, diversidad y segregacion. Tiempo discreto mensual; maximo un hogar por vivienda.
+
+## ODD: 3. PROCESOS Y ORDEN
+
+El estado inicial representa enero de 2011. Para pasar del mes actual al siguiente:
+1. Crecen los ingresos de los hogares.
+2. Cambian los alquileres segun IPC del mes de destino, entorno, presion del mes anterior, vacancia y regulacion.
+3. Se evalua la carga del alquiler y se acumulan meses de sobrecarga.
+4. Hogares con la tolerancia agotada buscan una vivienda vacia accesible. Eligen la mas cercana; si no encuentran, se marcan para salir.
+5. Se registran salidas economicas y despues salidas voluntarias.
+6. Se generan solicitudes de nuevos hogares y se intenta ocupar las viviendas disponibles.
+7. Se actualizan colores, tick, graficos y registro para CSV.
+
+NetLogo procesa hogares y viviendas en orden aleatorio dentro de cada `ask`. Los primeros en elegir pueden ocupar viviendas antes que otros; es una competencia por disponibilidad asumida.
+
+## ODD: 4. CONCEPTOS DE DISENO
+
+Emergencia: la composicion y distribucion espacial resultan de decisiones individuales y de las reglas de alquiler. Adaptacion: los hogares sobrecargados buscan vivienda accesible. Interaccion: compiten por vacantes y la composicion local interviene en alquileres y preferencias. Percepcion: los hogares sobrecargados conocen las vacantes del barrio; los nuevos comparan hasta diez opciones accesibles. No se modela aprendizaje.
+
+Aleatoriedad: distribucion lognormal de ingresos, grupos iniciales, llegadas Poisson, salidas voluntarias y orden de procesamiento. Semillas controlan la repeticion. Observacion: cuatro graficos, monitores, registro mensual y experimentos BehaviorSpace.
+
+La preferencia de hogares altos por el atractivo y la presencia de otros hogares altos es una hipotesis de comportamiento introducida en el codigo, no una conclusion descubierta independientemente.
+
+## ODD: 5. INICIALIZACION Y PARAMETROS
+
+Los valores siguientes son supuestos de la base, salvo el IPC corroborado. Su funcion es crear escenarios y deben someterse a sensibilidad; no se presentan como mediciones del barrio.
+
+- Ocupacion 92%: 575 hogares y 50 vacantes en 625 viviendas.
+- Probabilidades iniciales: bajo 30%, medio 55%, alto 15%; los porcentajes efectivos varian entre replicas.
+- Ingresos medios mensuales del hogar: 3500, 7500 y 16000 Bs. Variacion lognormal con sigma 0.25; se ajusta para conservar la media de cada grupo.
+- Alquiler inicial de cada vivienda ocupada: entre 20% y 35% del ingreso del hogar. Vacantes: referencia del entorno. Con max-carga = 35%, todos parten dentro del limite. Otros limites pueden iniciar con hogares sobrecargados.
+- Crecimiento nominal del ingreso: 5% anual; escenarios alternativos 2% y 3.5%. No es un ingreso real ajustado por inflacion.
+- Capacidad de pago: 35% del ingreso. Tolerancia: 3 meses consecutivos. Son reglas del modelo, no normas legales.
+- Solicitudes altas: media 2 hogares/mes; escenarios de 5 y 10. Otras solicitudes: media 3. Poisson no implica igual cantidad en cada mes ni garantiza el ingreso.
+- Salida voluntaria: probabilidad de 0.6% mensual por hogar. Es distinta de la salida economica.
+- Traspaso de inflacion 0.45: fraccion de la tasa de IPC mensual; ajuste provisional de la base a una referencia estimada, no coeficiente verificado.
+- Vecindario 0.5 y presion 0.5: coeficientes en porcentaje mensual, multiplicados por sus indicadores. No se suman siempre completos.
+- Descuento por vacancia 0.5: resta 0.5 puntos porcentuales al crecimiento mensual de viviendas vacias.
+- Ajuste de nuevo contrato 0.5: recorre la mitad de la diferencia hacia el alquiler medio del entorno.
+- Politica hipotetica: tope 5% anual, inicio 0; contratos vigentes o todas las viviendas. No describe una norma boliviana vigente.
+
+## ODD: 6. DATOS DE ENTRADA Y FUENTES
+
+IPC nacional anual 2011-2023 corroborado: 6.90, 4.54, 6.48, 5.19, 2.95, 4.00, 2.71, 1.51, 1.47, 0.67, 0.90, 3.12, 2.12 (%). Fuentes: INE; BCB https://www.bcb.gob.bo/?q=inflacion_anual y https://www.bcb.gob.bo/?page=1&amp;q=inflacion_anual . El IPC mide precios generales de Bolivia, no alquileres de Sopocachi.
+
+El modelo incluye la serie para funcionar sin archivos adicionales. Si encuentra `ipc_bolivia.csv` junto al modelo o en `Datos de entrada`, lo lee con la extension estandar CSV y coteja sus 13 anios y tasas con la serie corroborada. Si hay diferencias, detiene la inicializacion para revisar la fuente. El monitor muestra que fuente se utilizo. La inflacion manual solo actua si se desactiva `usar-ipc-historico?`.
+
+Cada tasa anual se convierte a un equivalente mensual constante; no se dispone de una serie observada mensual. De enero inicial a diciembre de 2011 hay once transiciones; 2012-2023 tienen doce cada uno. Es una reconstruccion retrospectiva, no un pronostico con informacion disponible en cada mes.
+
+Referencia 2011: La Prensa/eju.tv, 24/01/2011, https://eju.tv/2011/01/el-alquiler-de-departamentos-y-casas-subi-en-20-desde-2010/ . Reporta minimo de 300 USD para departamentos de 2-3 dormitorios en Sopocachi y zona Sur conjuntamente. No es media exclusiva del barrio. La conversion de la base a 2088 Bs usa 6.96 como simplificacion; ese tipo de cambio no corresponde a enero de 2011. No se impone 2088 Bs en el codigo.
+
+Referencia atribuida a junio 2023: 3066 Bs, calculada mediante interpolacion de datos atribuidos a Numbeo del centro de La Paz, no exclusivamente Sopocachi. El respaldo historico esta pendiente. Se conserva solo en el CSV de referencias por trazabilidad y se retira del grafico principal para no presentarla como observacion validada. Los CSV de referencias y fuentes explican sus limites. No se completan anios faltantes con observaciones inventadas.
+
+Referencia historica adicional: un canon contractual de 2600 Bs/mes en un departamento de Sopocachi, con inicio 04/07/2011 (tick 6), reportado por ERBOL el 02/02/2015 y corroborado por Correo del Sur el 04/02/2015. Fuentes: https://anteriorportal.erbol.com.bo/noticia/seguridad/02022015/revelan_que_dos_denuncias_contra_fiscal_departamental_se_rechazaron y https://hemeroteca.correodelsur.com/2015/02/04/262.php . Es el mismo caso en ambas noticias; no son dos observaciones. No se especifican dormitorios ni superficie. Sirve como contraste documental puntual, no como promedio del barrio ni como muestra suficiente para validar su trayectoria agregada. No se utiliza para recalibrar parametros.
+
+## ODD: 7. SUBMODELOS Y ECUACIONES
+
+Tasa mensual equivalente: m = (1 + tasa_anual/100)^(1/12) - 1.
+
+Ingreso: Y(t+1) = Y(t) * (1 + crecimiento_mensual). Para nuevos hogares se usa la misma distribucion inicial multiplicada por el factor acumulado del ingreso. No se reclasifican grupos por el aumento nominal.
+
+Crecimiento del alquiler: g = traspaso * IPC_mensual + (beta_vecindario/100) * max(0, proporcion_alta_local - proporcion_alta_inicial) + (beta_presion/100) * presion - (descuento_vacancia/100) si esta vacia. Alquiler(t+1) = alquiler(t) * (1+g). Los rangos permitidos de controles mantienen las tasas en valores admisibles.
+
+Presion = solicitudes_altas / (solicitudes_altas + vacantes + 0.000001). Las solicitudes del mes anterior inciden en la actualizacion siguiente. El termino pequeno evita division por cero.
+
+Contrato nuevo: P = R + ajuste * (referencia_entorno - R). Se consideran viviendas ocupadas del radio 2; sin referencias se conserva R. Con regulacion de todas las viviendas, el precio final no supera alquiler_mes_anterior * (1 + tope_mensual): se comparte el limite con el ajuste habitual. La politica es un equivalente mensual del tope anual, no un sistema legal de aniversarios de contrato.
+
+Sobrecarga: alquiler &gt; ingreso * max_carga/100. Con la tolerancia agotada se busca vivienda cuyo precio de entrada no supere ese limite. Si no hay, se registra desplazamiento economico.
+
+Segregacion: D = 0.5 * suma_bloques |altos_bloque/altos_totales - otros_bloque/otros_totales|. Diversidad: H = -suma_grupos p*ln(p)/ln(3). La segregacion depende de la division sintetica en bloques y no mide separacion entre bajos y medios por separado.
+
+## EXPERIMENTACION Y VALIDACION
+
+Tres experimentos principales: `01-sin-regulacion`, `02-contratos-vigentes`, `03-todas-las-viviendas`. Cada uno usa semillas 1-30 y crecimiento del ingreso 2%, 3.5% y 5%; mantiene solicitudes altas = 5 y tope = 5%. Permiten evaluar si el efecto de la politica depende del crecimiento de los ingresos.
+
+Los experimentos complementarios de la base exploran llegadas, topes, ambitos, traspaso e intensidades de entorno y presion. `referencia-exploratoria` (antes `validacion`) compara una trayectoria, sin certificar validacion empirica. `calibracion-traspaso` ajusta a una referencia provisional; no se usa como prueba independiente de confiabilidad.
+
+Hipotesis a contrastar en Python: mas solicitudes altas pueden aumentar presion y desplazamiento; una regulacion puede reducir desplazamiento bajo condiciones definidas; el efecto puede cambiar con crecimiento del ingreso y ambito. Las replicas permiten medir dispersion e incertidumbre; un resultado no significativo no demuestra equivalencia con la realidad.
+
+La rubrica exige comparar simulacion con datos historicos reales. Las referencias puntuales disponibles no constituyen una muestra homogenea y representativa para validar la trayectoria agregada de alquileres. Esa validacion estadistica permanece pendiente de mas observaciones comparables. Ejecutar sin errores verifica funcionamiento, no exactitud empirica. No debe afirmarse que el modelo ya cumple ese criterio completo ni que predice el comportamiento real del barrio.
+
+Con ingresos creciendo 5% anual, contratos limitados a 5% y hogares inicialmente capaces de pagar, puede aparecer cero desplazamiento por la construccion del escenario. No demuestra que una politica real elimine el desplazamiento. Los escenarios con ingresos de 2% y 3.5% permiten examinar esta dependencia.
+
+## IMPLEMENTACION Y FUENTES
+
+NetLogo 7 y extension estandar CSV. El modelo utiliza hogares, viviendas, pasos mensuales, reglas de capacidad de pago y experimentos con semillas. Las ecuaciones y fuentes se describen en el ODD anterior. Base del proyecto de Sopocachi del equipo, adaptada originalmente de un modelo de Barrio Italia (Santiago).
+</info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="link" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="link direction" rotatable="true" editableColorIndex="0">
+      <line endX="30" startY="150" marked="true" color="-1920102913" endY="225" startX="150"></line>
+      <line endX="270" startY="150" marked="true" color="-1920102913" endY="225" startX="150"></line>
+    </shape>
+    <shape name="moose" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="196" y="228"></point>
+        <point x="198" y="297"></point>
+        <point x="180" y="297"></point>
+        <point x="178" y="244"></point>
+        <point x="166" y="213"></point>
+        <point x="136" y="213"></point>
+        <point x="106" y="213"></point>
+        <point x="79" y="227"></point>
+        <point x="73" y="259"></point>
+        <point x="50" y="257"></point>
+        <point x="49" y="229"></point>
+        <point x="38" y="197"></point>
+        <point x="26" y="168"></point>
+        <point x="26" y="137"></point>
+        <point x="46" y="120"></point>
+        <point x="101" y="122"></point>
+        <point x="147" y="102"></point>
+        <point x="181" y="111"></point>
+        <point x="217" y="121"></point>
+        <point x="256" y="136"></point>
+        <point x="294" y="151"></point>
+        <point x="286" y="169"></point>
+        <point x="256" y="169"></point>
+        <point x="241" y="198"></point>
+        <point x="211" y="188"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="74" y="258"></point>
+        <point x="87" y="299"></point>
+        <point x="63" y="297"></point>
+        <point x="49" y="256"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="135"></point>
+        <point x="15" y="186"></point>
+        <point x="10" y="200"></point>
+        <point x="23" y="217"></point>
+        <point x="25" y="188"></point>
+        <point x="35" y="141"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="150"></point>
+        <point x="253" y="100"></point>
+        <point x="231" y="94"></point>
+        <point x="213" y="100"></point>
+        <point x="208" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="225" y="120"></point>
+        <point x="204" y="66"></point>
+        <point x="207" y="29"></point>
+        <point x="185" y="56"></point>
+        <point x="178" y="27"></point>
+        <point x="171" y="59"></point>
+        <point x="150" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="225" y="120"></point>
+        <point x="249" y="61"></point>
+        <point x="241" y="31"></point>
+        <point x="265" y="56"></point>
+        <point x="272" y="27"></point>
+        <point x="280" y="59"></point>
+        <point x="300" y="45"></point>
+        <point x="285" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="moose-face" rotatable="false" editableColorIndex="0">
+      <circle x="101" y="110" marked="true" color="-1936945921" diameter="95" filled="true"></circle>
+      <circle x="111" y="170" marked="true" color="-1936945921" diameter="77" filled="true"></circle>
+      <polygon color="-1936945921" filled="true" marked="true">
+        <point x="135" y="243"></point>
+        <point x="140" y="267"></point>
+        <point x="144" y="253"></point>
+        <point x="150" y="272"></point>
+        <point x="156" y="250"></point>
+        <point x="158" y="258"></point>
+        <point x="161" y="241"></point>
+      </polygon>
+      <circle x="127" y="222" marked="false" color="255" diameter="9" filled="true"></circle>
+      <circle x="157" y="222" marked="false" color="255" diameter="8" filled="true"></circle>
+      <circle x="118" y="143" marked="false" color="-1" diameter="16" filled="true"></circle>
+      <circle x="159" y="143" marked="false" color="-1" diameter="16" filled="true"></circle>
+      <polygon color="-1936945921" filled="true" marked="true">
+        <point x="106" y="135"></point>
+        <point x="88" y="135"></point>
+        <point x="71" y="111"></point>
+        <point x="79" y="95"></point>
+        <point x="86" y="110"></point>
+        <point x="111" y="121"></point>
+      </polygon>
+      <polygon color="-1936945921" filled="true" marked="true">
+        <point x="205" y="134"></point>
+        <point x="190" y="135"></point>
+        <point x="185" y="122"></point>
+        <point x="209" y="115"></point>
+        <point x="212" y="99"></point>
+        <point x="218" y="118"></point>
+      </polygon>
+      <polygon color="-1936945921" filled="true" marked="true">
+        <point x="118" y="118"></point>
+        <point x="95" y="98"></point>
+        <point x="69" y="84"></point>
+        <point x="23" y="76"></point>
+        <point x="8" y="35"></point>
+        <point x="27" y="19"></point>
+        <point x="27" y="40"></point>
+        <point x="38" y="47"></point>
+        <point x="48" y="16"></point>
+        <point x="55" y="23"></point>
+        <point x="58" y="41"></point>
+        <point x="71" y="35"></point>
+        <point x="75" y="15"></point>
+        <point x="90" y="19"></point>
+        <point x="86" y="38"></point>
+        <point x="100" y="49"></point>
+        <point x="111" y="76"></point>
+        <point x="117" y="99"></point>
+      </polygon>
+      <polygon color="-1936945921" filled="true" marked="true">
+        <point x="167" y="112"></point>
+        <point x="190" y="96"></point>
+        <point x="221" y="84"></point>
+        <point x="263" y="74"></point>
+        <point x="276" y="30"></point>
+        <point x="258" y="13"></point>
+        <point x="258" y="35"></point>
+        <point x="244" y="38"></point>
+        <point x="240" y="11"></point>
+        <point x="230" y="11"></point>
+        <point x="226" y="35"></point>
+        <point x="212" y="39"></point>
+        <point x="200" y="15"></point>
+        <point x="192" y="18"></point>
+        <point x="195" y="43"></point>
+        <point x="169" y="64"></point>
+        <point x="165" y="92"></point>
+      </polygon>
+    </shape>
+    <shape name="newwolf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="20" y="205"></point>
+        <point x="26" y="181"></point>
+        <point x="45" y="154"></point>
+        <point x="54" y="144"></point>
+        <point x="70" y="135"></point>
+        <point x="80" y="135"></point>
+        <point x="98" y="133"></point>
+        <point x="132" y="132"></point>
+        <point x="128" y="129"></point>
+        <point x="161" y="126"></point>
+        <point x="178" y="123"></point>
+        <point x="191" y="123"></point>
+        <point x="212" y="122"></point>
+        <point x="225" y="111"></point>
+        <point x="226" y="122"></point>
+        <point x="224" y="123"></point>
+        <point x="234" y="120"></point>
+        <point x="247" y="113"></point>
+        <point x="243" y="124"></point>
+        <point x="258" y="131"></point>
+        <point x="261" y="135"></point>
+        <point x="281" y="138"></point>
+        <point x="276" y="152"></point>
+        <point x="254" y="155"></point>
+        <point x="246" y="169"></point>
+        <point x="235" y="174"></point>
+        <point x="219" y="182"></point>
+        <point x="198" y="189"></point>
+        <point x="194" y="213"></point>
+        <point x="194" y="228"></point>
+        <point x="196" y="239"></point>
+        <point x="204" y="246"></point>
+        <point x="190" y="248"></point>
+        <point x="187" y="232"></point>
+        <point x="184" y="217"></point>
+        <point x="185" y="198"></point>
+        <point x="183" y="225"></point>
+        <point x="190" y="248"></point>
+        <point x="193" y="255"></point>
+        <point x="182" y="255"></point>
+        <point x="174" y="226"></point>
+        <point x="173" y="200"></point>
+        <point x="135" y="208"></point>
+        <point x="117" y="204"></point>
+        <point x="101" y="205"></point>
+        <point x="80" y="207"></point>
+        <point x="77" y="177"></point>
+        <point x="80" y="216"></point>
+        <point x="67" y="231"></point>
+        <point x="52" y="238"></point>
+        <point x="54" y="249"></point>
+        <point x="61" y="259"></point>
+        <point x="65" y="263"></point>
+        <point x="55" y="265"></point>
+        <point x="45" y="245"></point>
+        <point x="54" y="265"></point>
+        <point x="46" y="264"></point>
+        <point x="38" y="254"></point>
+        <point x="34" y="235"></point>
+        <point x="39" y="225"></point>
+        <point x="46" y="218"></point>
+        <point x="46" y="201"></point>
+        <point x="41" y="209"></point>
+        <point x="35" y="218"></point>
+        <point x="24" y="220"></point>
+        <point x="21" y="211"></point>
+        <point x="21" y="216"></point>
+      </polygon>
+      <line endX="259" startY="153" marked="false" color="255" endY="150" startX="275"></line>
+      <polygon color="255" filled="true" marked="false">
+        <point x="253" y="133"></point>
+        <point x="245" y="131"></point>
+        <point x="245" y="133"></point>
+      </polygon>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="sheep" rotatable="false" editableColorIndex="15">
+      <circle x="203" y="65" marked="true" color="-1" diameter="88" filled="true"></circle>
+      <circle x="70" y="65" marked="true" color="-1" diameter="162" filled="true"></circle>
+      <circle x="150" y="105" marked="true" color="-1" diameter="120" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="218" y="120"></point>
+        <point x="240" y="165"></point>
+        <point x="255" y="165"></point>
+        <point x="278" y="120"></point>
+      </polygon>
+      <circle x="214" y="72" marked="false" color="-1920102913" diameter="67" filled="true"></circle>
+      <rectangle endX="179" startY="223" marked="true" color="-1" endY="298" startX="164" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="45" y="285"></point>
+        <point x="30" y="285"></point>
+        <point x="30" y="240"></point>
+        <point x="15" y="195"></point>
+        <point x="45" y="210"></point>
+      </polygon>
+      <circle x="3" y="83" marked="true" color="-1" diameter="150" filled="true"></circle>
+      <rectangle endX="80" startY="221" marked="true" color="-1" endY="296" startX="65" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="210" y="285"></point>
+        <point x="210" y="240"></point>
+        <point x="240" y="210"></point>
+        <point x="195" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="276" y="85"></point>
+        <point x="285" y="105"></point>
+        <point x="302" y="99"></point>
+        <point x="294" y="83"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="219" y="85"></point>
+        <point x="210" y="105"></point>
+        <point x="193" y="99"></point>
+        <point x="201" y="83"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="wolf" rotatable="false" editableColorIndex="0">
+      <polygon color="255" filled="true" marked="false">
+        <point x="253" y="133"></point>
+        <point x="245" y="131"></point>
+        <point x="245" y="133"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="2" y="194"></point>
+        <point x="13" y="197"></point>
+        <point x="30" y="191"></point>
+        <point x="38" y="193"></point>
+        <point x="38" y="205"></point>
+        <point x="20" y="226"></point>
+        <point x="20" y="257"></point>
+        <point x="27" y="265"></point>
+        <point x="38" y="266"></point>
+        <point x="40" y="260"></point>
+        <point x="31" y="253"></point>
+        <point x="31" y="230"></point>
+        <point x="60" y="206"></point>
+        <point x="68" y="198"></point>
+        <point x="75" y="209"></point>
+        <point x="66" y="228"></point>
+        <point x="65" y="243"></point>
+        <point x="82" y="261"></point>
+        <point x="84" y="268"></point>
+        <point x="100" y="267"></point>
+        <point x="103" y="261"></point>
+        <point x="77" y="239"></point>
+        <point x="79" y="231"></point>
+        <point x="100" y="207"></point>
+        <point x="98" y="196"></point>
+        <point x="119" y="201"></point>
+        <point x="143" y="202"></point>
+        <point x="160" y="195"></point>
+        <point x="166" y="210"></point>
+        <point x="172" y="213"></point>
+        <point x="173" y="238"></point>
+        <point x="167" y="251"></point>
+        <point x="160" y="248"></point>
+        <point x="154" y="265"></point>
+        <point x="169" y="264"></point>
+        <point x="178" y="247"></point>
+        <point x="186" y="240"></point>
+        <point x="198" y="260"></point>
+        <point x="200" y="271"></point>
+        <point x="217" y="271"></point>
+        <point x="219" y="262"></point>
+        <point x="207" y="258"></point>
+        <point x="195" y="230"></point>
+        <point x="192" y="198"></point>
+        <point x="210" y="184"></point>
+        <point x="227" y="164"></point>
+        <point x="242" y="144"></point>
+        <point x="259" y="145"></point>
+        <point x="284" y="151"></point>
+        <point x="277" y="141"></point>
+        <point x="293" y="140"></point>
+        <point x="299" y="134"></point>
+        <point x="297" y="127"></point>
+        <point x="273" y="119"></point>
+        <point x="270" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="-1" y="195"></point>
+        <point x="14" y="180"></point>
+        <point x="36" y="166"></point>
+        <point x="40" y="153"></point>
+        <point x="53" y="140"></point>
+        <point x="82" y="131"></point>
+        <point x="134" y="133"></point>
+        <point x="159" y="126"></point>
+        <point x="188" y="115"></point>
+        <point x="227" y="108"></point>
+        <point x="236" y="102"></point>
+        <point x="238" y="98"></point>
+        <point x="268" y="86"></point>
+        <point x="269" y="92"></point>
+        <point x="281" y="87"></point>
+        <point x="269" y="103"></point>
+        <point x="269" y="113"></point>
+      </polygon>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 155 [ go ]</previewCommands>
+  <experiments>
+<experiment name="01-sin-regulacion" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>count hogares</metric><metric>viviendas-vacias</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>referencia-ipc-ocupadas</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>indice-disimilitud</metric><metric>segregacion-comparable?</metric><metric>indice-diversidad</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="false" /></enumeratedValueSet><enumeratedValueSet variable="ambito-regulacion"><value value="&quot;solo contratos vigentes&quot;" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-otros-mes"><value value="3" /></enumeratedValueSet><enumeratedValueSet variable="crecimiento-ingreso-anual"><value value="2" /><value value="3.5" /><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="tope-aumento-anual"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="inicio-regulacion"><value value="0" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="02-contratos-vigentes" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>count hogares</metric><metric>viviendas-vacias</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>referencia-ipc-ocupadas</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>indice-disimilitud</metric><metric>segregacion-comparable?</metric><metric>indice-diversidad</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="ambito-regulacion"><value value="&quot;solo contratos vigentes&quot;" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-otros-mes"><value value="3" /></enumeratedValueSet><enumeratedValueSet variable="crecimiento-ingreso-anual"><value value="2" /><value value="3.5" /><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="tope-aumento-anual"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="inicio-regulacion"><value value="0" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="03-todas-las-viviendas" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>count hogares</metric><metric>viviendas-vacias</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>referencia-ipc-ocupadas</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>indice-disimilitud</metric><metric>segregacion-comparable?</metric><metric>indice-diversidad</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="ambito-regulacion"><value value="&quot;todas las viviendas&quot;" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-otros-mes"><value value="3" /></enumeratedValueSet><enumeratedValueSet variable="crecimiento-ingreso-anual"><value value="2" /><value value="3.5" /><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="tope-aumento-anual"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="inicio-regulacion"><value value="0" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="referencia-exploratoria" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>alquiler-solo-inflacion</metric><metric>componente-demanda</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>desplazados-bajo</metric><metric>desplazados-medio</metric><metric>desplazados-alto</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>viviendas-vacias</metric><metric>pct-vacias</metric><metric>count hogares</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric><metric>indice-disimilitud</metric><metric>indice-diversidad</metric><metric>llegadas-alto</metric><metric>rechazados-alto</metric><metric>llegadas-otros</metric><metric>rechazados-otros</metric><metric>pct-iniciales-que-permanecen</metric><metric>percentil-alquiler 10</metric><metric>percentil-alquiler 50</metric><metric>percentil-alquiler 90</metric><metric>pct-en-rango-observado</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="false" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="2" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="escenarios" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>alquiler-solo-inflacion</metric><metric>componente-demanda</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>desplazados-bajo</metric><metric>desplazados-medio</metric><metric>desplazados-alto</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>viviendas-vacias</metric><metric>pct-vacias</metric><metric>count hogares</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric><metric>indice-disimilitud</metric><metric>indice-diversidad</metric><metric>llegadas-alto</metric><metric>rechazados-alto</metric><metric>llegadas-otros</metric><metric>rechazados-otros</metric><metric>pct-iniciales-que-permanecen</metric><metric>percentil-alquiler 10</metric><metric>percentil-alquiler 50</metric><metric>percentil-alquiler 90</metric><metric>pct-en-rango-observado</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="2" /><value value="5" /><value value="10" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="false" /><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="tope-aumento-anual"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="inicio-regulacion"><value value="0" /></enumeratedValueSet><enumeratedValueSet variable="ambito-regulacion"><value value="&quot;solo contratos vigentes&quot;" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="regulacion-tope-ambito" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>alquiler-solo-inflacion</metric><metric>componente-demanda</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>desplazados-bajo</metric><metric>desplazados-medio</metric><metric>desplazados-alto</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>viviendas-vacias</metric><metric>pct-vacias</metric><metric>count hogares</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric><metric>indice-disimilitud</metric><metric>indice-diversidad</metric><metric>llegadas-alto</metric><metric>rechazados-alto</metric><metric>llegadas-otros</metric><metric>rechazados-otros</metric><metric>pct-iniciales-que-permanecen</metric><metric>percentil-alquiler 10</metric><metric>percentil-alquiler 50</metric><metric>percentil-alquiler 90</metric><metric>pct-en-rango-observado</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="tope-aumento-anual"><value value="0" /><value value="3" /><value value="6" /><value value="10" /></enumeratedValueSet><enumeratedValueSet variable="ambito-regulacion"><value value="&quot;solo contratos vigentes&quot;" /><value value="&quot;todas las viviendas&quot;" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="calibracion-traspaso" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>alquiler-solo-inflacion</metric><metric>componente-demanda</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>desplazados-bajo</metric><metric>desplazados-medio</metric><metric>desplazados-alto</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>viviendas-vacias</metric><metric>pct-vacias</metric><metric>count hogares</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric><metric>indice-disimilitud</metric><metric>indice-diversidad</metric><metric>llegadas-alto</metric><metric>rechazados-alto</metric><metric>llegadas-otros</metric><metric>rechazados-otros</metric><metric>pct-iniciales-que-permanecen</metric><metric>percentil-alquiler 10</metric><metric>percentil-alquiler 50</metric><metric>percentil-alquiler 90</metric><metric>pct-en-rango-observado</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="false" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="2" /></enumeratedValueSet><steppedValueSet variable="traspaso-inflacion" first="0.4" step="0.05" last="1" /><steppedValueSet variable="semilla" first="1" step="1" last="20" /></constants></experiment>
+<experiment name="regulacion-vs-ingreso" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>alquiler-solo-inflacion</metric><metric>componente-demanda</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>desplazados-bajo</metric><metric>desplazados-medio</metric><metric>desplazados-alto</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>viviendas-vacias</metric><metric>pct-vacias</metric><metric>count hogares</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric><metric>indice-disimilitud</metric><metric>indice-diversidad</metric><metric>llegadas-alto</metric><metric>rechazados-alto</metric><metric>llegadas-otros</metric><metric>rechazados-otros</metric><metric>pct-iniciales-que-permanecen</metric><metric>percentil-alquiler 10</metric><metric>percentil-alquiler 50</metric><metric>percentil-alquiler 90</metric><metric>pct-en-rango-observado</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="crecimiento-ingreso-anual"><value value="2" /><value value="3.5" /><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="false" /><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="tope-aumento-anual"><value value="5" /></enumeratedValueSet><enumeratedValueSet variable="ambito-regulacion"><value value="&quot;solo contratos vigentes&quot;" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="30" /></constants></experiment>
+<experiment name="sensibilidad-betas" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="155">
+      <setup>setup</setup><go>go</go><metrics><metric>anio</metric><metric>mes</metric><metric>alquiler-promedio</metric><metric>alquiler-promedio-ocupadas</metric><metric>alquiler-solo-inflacion</metric><metric>componente-demanda</metric><metric>desplazados</metric><metric>desplazados-iniciales</metric><metric>tasa-desplazamiento</metric><metric>desplazados-bajo</metric><metric>desplazados-medio</metric><metric>desplazados-alto</metric><metric>mudanzas-internas</metric><metric>salidas-voluntarias</metric><metric>viviendas-vacias</metric><metric>pct-vacias</metric><metric>count hogares</metric><metric>pct-grupo "bajo"</metric><metric>pct-grupo "medio"</metric><metric>pct-grupo "alto"</metric><metric>carga-promedio</metric><metric>pct-sobrecargados</metric><metric>indice-disimilitud</metric><metric>indice-diversidad</metric><metric>llegadas-alto</metric><metric>rechazados-alto</metric><metric>llegadas-otros</metric><metric>rechazados-otros</metric><metric>pct-iniciales-que-permanecen</metric><metric>percentil-alquiler 10</metric><metric>percentil-alquiler 50</metric><metric>percentil-alquiler 90</metric><metric>pct-en-rango-observado</metric></metrics><constants><enumeratedValueSet variable="meses-simulacion"><value value="155" /></enumeratedValueSet><enumeratedValueSet variable="usar-ipc-historico?"><value value="true" /></enumeratedValueSet><enumeratedValueSet variable="regulacion?"><value value="false" /></enumeratedValueSet><enumeratedValueSet variable="llegadas-alto-mes"><value value="2" /></enumeratedValueSet><enumeratedValueSet variable="beta-vecindario"><value value="0" /><value value="0.5" /><value value="1" /><value value="2" /></enumeratedValueSet><enumeratedValueSet variable="beta-presion"><value value="0" /><value value="1" /><value value="2" /></enumeratedValueSet><steppedValueSet variable="semilla" first="1" step="1" last="10" /></constants></experiment>
+</experiments>
+
+</model>

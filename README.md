@@ -20,7 +20,7 @@ El archivo de Canva se mantiene en Canva para conservar los elementos editables 
 
 - `datos/ipc_bolivia.csv`: tasas históricas de IPC usadas como entrada de inflación.
 - `datos/datos_observados_alquiler.csv` y `datos/tabla_datos_fuentes.csv`: referencias y trazabilidad de fuentes; el contrato de 2600 Bs de julio de 2011 es un caso individual, no una media barrial.
-- `datos/gentrificacion_sopocachi (3) 01-sin-regulacion-table.csv`, `gentrificacion_sopocachi (3) 02-contratos-vigentes-table.csv` y `gentrificacion_sopocachi (3) 03-todas-las-viviendas-table.csv`: tablas mensuales de BehaviorSpace, 30 réplicas por combinación de crecimiento de ingresos.
+- `datos/gentrificacion_sopocachi (3) 01-sin-regulacion-table.csv.gz`, `gentrificacion_sopocachi (3) 02-contratos-vigentes-table.csv.gz` y `gentrificacion_sopocachi (3) 03-todas-las-viviendas-table.csv.gz`: tablas mensuales de BehaviorSpace comprimidas con gzip, 30 réplicas por combinación de crecimiento de ingresos. Pandas las lee directamente como CSV; para abrirlas en Excel, descomprimir primero.
 - `datos/resultados_complementarios.csv`: corridas adicionales de sensibilidad y referencia exploratoria.
 
 ## Cómo reproducir
@@ -28,7 +28,7 @@ El archivo de Canva se mantiene en Canva para conservar los elementos editables 
 1. Abrir `modelo/gentrificacion_sopocachi.nlogox` en NetLogo. El modelo incluye la serie de IPC y puede funcionar sin un archivo externo. Para cotejar el CSV, copiar `datos/ipc_bolivia.csv` junto al modelo antes de ejecutar `setup`.
 2. Ejecutar `setup` y luego `go`. Un tick equivale a un mes. Con 155 meses transcurridos, la fecha llega a diciembre de 2023.
 3. Para repetir las comparaciones, abrir el Analizador de Comportamiento del modelo y ejecutar `01-sin-regulacion`, `02-contratos-vigentes` y `03-todas-las-viviendas`, exportando las tablas. Los CSV de esta carpeta conservan las salidas ya usadas en el informe.
-4. Abrir `analisis/analisis_sopocachi.ipynb` en Colab. El notebook carga los tres CSV desde la ruta de Drive indicada en su primera celda de lectura; al usar otra carpeta, ajustar únicamente esas tres rutas. Usa pandas, matplotlib y scipy.
+4. Ejecutar `analisis/analisis_sopocachi.ipynb` con el directorio raíz de este repositorio como carpeta de trabajo. El notebook lee `datos/...` y utiliza pandas, matplotlib y scipy. En Colab, primero clonar o subir el repositorio para que exista la carpeta `datos` junto al notebook.
 
 ## Alcance de los resultados
 
